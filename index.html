@@ -1489,7 +1489,7 @@ function renderRotaTodoPreview(){
         return;
     }
 
-    const visible = items.slice(0,4);
+    const visible = items;
 
     visible.forEach(function(item){
         const row = document.createElement("div");
@@ -1555,7 +1555,7 @@ function renderRotaBirthdayPreview(){
         return;
     }
 
-    const visible = entries.slice(0,3);
+    const visible = entries;
 
     visible.forEach(function(person){
         const row = document.createElement("div");
