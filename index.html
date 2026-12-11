@@ -801,6 +801,13 @@ h1{
     font-size:12.5px;
     line-height:1.35;
 }
+.alerts-info{
+    margin:6px 22px 0;
+    text-align:center;
+    color:rgba(255,255,255,.75);
+    font-size:11.5px;
+    line-height:1.4;
+}
 .signout-btn{
     display:block;
     margin:18px auto 0;
@@ -918,6 +925,7 @@ h1{
         <button class="add-birthday" id="addBirthdayBtn">＋ Add Birthday</button>
         <button class="alerts-btn" id="alertsBtn">🔔 Turn on phone alerts</button>
         <div class="alerts-status" id="alertsStatus"></div>
+        <div class="alerts-info" id="alertsInfo"></div>
         <button class="signout-btn" id="signOutBtn">Sign out</button>
     </section>
 
@@ -2006,6 +2014,73 @@ function alertsSupported(){
     }
 }
 
+let alertsJobStatus = null;
+let alertsPhoneCount = null;
+
+function storedAlertToken(){
+    try{ return localStorage.getItem("alertsToken") || ""; }catch(e){ return ""; }
+}
+
+function storeAlertToken(token){
+    try{ localStorage.setItem("alertsToken",token); }catch(e){}
+}
+
+function alertErrorText(error){
+    return (error && (error.code || error.name || error.message)) || "unknown error";
+}
+
+function renderAlertsInfo(){
+    const el = document.getElementById("alertsInfo");
+    if(!el) return;
+
+    const lines = [];
+
+    if(alertsPhoneCount !== null){
+        lines.push("Phones signed up: "+alertsPhoneCount);
+    }
+
+    const st = alertsJobStatus;
+    if(st && st.at){
+        const when = new Date(st.at).toLocaleString("en-GB",{
+            weekday:"short",day:"numeric",month:"short",hour:"2-digit",minute:"2-digit"
+        });
+        const plural = function(n,word){ return n+" "+word+(n === 1 ? "" : "s"); };
+        let what = "";
+
+        if(st.kind === "sent") what = "sent "+plural(st.alerts||0,"alert")+" to "+plural(st.phones||0,"phone");
+        else if(st.kind === "test") what = "test alert sent to "+plural(st.phones||0,"phone");
+        else if(st.kind === "nothing") what = "nothing due that day";
+        else if(st.kind === "no-phones") what = "no phones signed up";
+        else if(st.kind === "failed") what = "couldn't send";
+        else what = st.kind || "ran";
+
+        if(st.failed && st.failed.length) what += " ("+st.failed.join(", ")+")";
+        lines.push("Last 9am check: "+when+" · "+what);
+    }else if(alertsPhoneCount !== null){
+        lines.push("Last 9am check: hasn't run yet");
+    }
+
+    el.textContent = "";
+    lines.forEach(function(line,i){
+        if(i) el.appendChild(document.createElement("br"));
+        el.appendChild(document.createTextNode(line));
+    });
+}
+
+function watchAlertsInfo(){
+    if(!database) return;
+
+    database.ref("pushStatus").on("value",function(snapshot){
+        alertsJobStatus = snapshot.val();
+        renderAlertsInfo();
+    },function(e){ console.warn("Alert status:",e); });
+
+    database.ref("pushTokens").on("value",function(snapshot){
+        alertsPhoneCount = Object.keys(snapshot.val() || {}).length;
+        renderAlertsInfo();
+    },function(e){ console.warn("Alert phones:",e); });
+}
+
 function setAlertsStatus(text){
     const el = document.getElementById("alertsStatus");
     if(el) el.textContent = text;
@@ -2021,9 +2096,12 @@ function updateAlertsUI(){
     }else if(!alertsSupported()){
         btn.style.display = "none";
         setAlertsStatus("Phone alerts aren't supported in this browser.");
-    }else if(Notification.permission === "granted"){
+    }else if(Notification.permission === "granted" && storedAlertToken()){
         btn.textContent = "🔔 Alerts are on";
         setAlertsStatus("This phone gets your to-dos and birthdays at 9am.");
+    }else if(Notification.permission === "granted"){
+        btn.textContent = "🔔 Finish setting up alerts";
+        setAlertsStatus("Alerts aren't linked to this phone yet. Tap the button to try again.");
     }else if(Notification.permission === "denied"){
         btn.textContent = "🔔 Alerts are blocked";
         setAlertsStatus("Alerts are switched off for this app. Turn them on in Settings → Notifications.");
@@ -2043,6 +2121,14 @@ async function registerForAlerts(){
         added:Date.now(),
         device:navigator.userAgent.slice(0,120)
     });
+
+    /* This phone's link has changed: drop the old one so it doesn't linger. */
+    const old = storedAlertToken();
+    if(old && old !== token){
+        database.ref("pushTokens/"+old).remove().catch(function(){});
+    }
+    storeAlertToken(token);
+    return token;
 }
 
 function setupAlerts(){
@@ -2065,7 +2151,7 @@ function setupAlerts(){
             }
         }catch(error){
             console.error("Alerts error:",error);
-            setAlertsStatus("Couldn't turn on alerts. Check you're signed in and try again.");
+            setAlertsStatus("Couldn't turn on alerts ("+alertErrorText(error)+"). Check you're signed in and try again.");
             return;
         }
         updateAlertsUI();
@@ -2075,7 +2161,12 @@ function setupAlerts(){
 /* Re-register quietly each time the app opens, so the phone's alert token stays current. */
 function refreshAlerts(){
     if(alertsSupported() && Notification.permission === "granted"){
-        registerForAlerts().catch(function(e){ console.warn("Alert refresh:",e); });
+        registerForAlerts().then(updateAlertsUI).catch(function(e){
+            console.warn("Alert refresh:",e);
+            if(!storedAlertToken()){
+                setAlertsStatus("Couldn't link alerts to this phone ("+alertErrorText(e)+"). Tap the button to try again.");
+            }
+        });
     }
 }
 
@@ -2109,6 +2200,7 @@ function setupAuth(){
 
             if(!listenersStarted){
                 listenersStarted = true;
+                watchAlertsInfo();
                 loadData();
                 loadBirthdays();
             }
