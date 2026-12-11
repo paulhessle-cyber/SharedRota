@@ -72,9 +72,24 @@ function buildMessages(db,y,m,d){
 
 module.exports = {londonParts,buildMessages,todosFor,hasBirthday};
 
+/* Records what the job did, so the app can show it under the alerts button. */
+async function writeStatus(db,status){
+    try{
+        await db.ref("pushStatus").set(Object.assign({at:Date.now()},status));
+    }catch(e){
+        console.log("Could not save status:",e.message);
+    }
+}
+
+const DEAD_TOKEN = ["messaging/registration-token-not-registered","messaging/invalid-registration-token"];
+
 async function main(){
     const admin = require("firebase-admin");
     const testMode = process.env.TEST_MODE === "true";
+
+    if(!process.env.FIREBASE_SERVICE_ACCOUNT){
+        throw new Error("The FIREBASE_SERVICE_ACCOUNT secret is missing. Add it in GitHub: Settings > Secrets and variables > Actions.");
+    }
 
     admin.initializeApp({
         credential:admin.credential.cert(JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT)),
@@ -85,23 +100,17 @@ async function main(){
     const now = londonParts(new Date());
     const today = key(now.year,now.month,now.day);
 
-    if(!testMode){
-        if(now.hour < 9 || now.hour >= 13){
-            console.log("Not the alert window (UK hour "+now.hour+"). Nothing to do.");
-            return;
-        }
-        const sentRef = db.ref("pushSent/"+today);
-        const claim = await sentRef.transaction(function(v){ return v ? undefined : Date.now(); });
-        if(!claim.committed){
-            console.log("Already sent today.");
-            return;
-        }
+    if(!testMode && (now.hour < 9 || now.hour >= 13)){
+        console.log("Not the alert window (UK hour "+now.hour+"). Nothing to do.");
+        return;
     }
 
     const snap = await db.ref("pushTokens").once("value");
-    const tokens = Object.keys(snap.val() || {});
+    let tokens = Object.keys(snap.val() || {});
+
     if(!tokens.length){
         console.log("No phones registered yet.");
+        await writeStatus(db,{date:today,kind:"no-phones",phones:0,test:testMode});
         return;
     }
 
@@ -117,12 +126,27 @@ async function main(){
         msgs = buildMessages({rota:rota.val(),rotaOverrides:overrides.val(),birthdays:birthdays.val()},now.year,now.month,now.day);
     }
 
+    const sentRef = db.ref("pushSent/"+today);
+    if(!testMode){
+        const claim = await sentRef.transaction(function(v){ return v ? undefined : Date.now(); });
+        if(!claim.committed){
+            console.log("Already handled today.");
+            return;
+        }
+    }
+
     if(!msgs.length){
         console.log("Nothing to alert about today.");
+        await writeStatus(db,{date:today,kind:"nothing",phones:tokens.length});
         return;
     }
 
+    let delivered = 0;
+    const failures = new Set();
+
     for(const m of msgs){
+        if(!tokens.length) break;
+
         const res = await admin.messaging().sendEachForMulticast({
             tokens:tokens,
             data:{title:m.title,body:m.body,tag:m.tag},
@@ -131,17 +155,35 @@ async function main(){
 
         const dead = [];
         res.responses.forEach(function(r,i){
-            if(!r.success){
-                const code = r.error && r.error.code;
-                console.log("Send failed:",code);
-                if(code === "messaging/registration-token-not-registered" || code === "messaging/invalid-registration-token"){
-                    dead.push(tokens[i]);
-                }
-            }
+            if(r.success) return;
+            const code = (r.error && r.error.code) || "unknown";
+            console.log("Send failed:",code,r.error && r.error.message);
+            if(DEAD_TOKEN.includes(code)) dead.push(tokens[i]);
+            else failures.add(code);
         });
-        for(const t of dead) await db.ref("pushTokens/"+t).remove();
+
+        for(const t of dead){
+            await db.ref("pushTokens/"+t).remove();
+            failures.add("old phone link removed");
+        }
+        tokens = tokens.filter(function(t){ return !dead.includes(t); });
+
+        delivered = Math.max(delivered,res.successCount);
         console.log("Sent '"+m.title+"' to "+res.successCount+" phone(s).");
     }
+
+    /* Nothing reached any phone for a reason other than old links: let a later run today try again. */
+    if(!testMode && delivered === 0 && failures.size && tokens.length){
+        await sentRef.remove();
+    }
+
+    await writeStatus(db,{
+        date:today,
+        kind:testMode ? "test" : (delivered ? "sent" : "failed"),
+        alerts:msgs.length,
+        phones:delivered,
+        failed:Array.from(failures)
+    });
 }
 
 if(require.main === module){
